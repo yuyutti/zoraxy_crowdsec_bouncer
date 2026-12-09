@@ -13,6 +13,7 @@ import tempfile
 import threading
 import time
 import urllib.parse
+from contextlib import closing
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -65,6 +66,7 @@ def measure(binary, count, fixture):
     samples = {'steady': [], 'full': []}
     memory = {'steady': [], 'startup': [], 'full': []}
     wrong_results = []
+    probe_errors = []
     phase = 'startup'
     done = threading.Event()
 
@@ -113,7 +115,7 @@ def measure(binary, count, fixture):
     def wait_for_sync(mode, ip, code):
         actual_mode, started, cpu_before = pulls.get(timeout=30)
         assert actual_mode == mode, (mode, actual_mode)
-        with http.client.HTTPConnection('127.0.0.1', port, timeout=5) as conn:
+        with closing(http.client.HTTPConnection('127.0.0.1', port, timeout=5)) as conn:
             while time.perf_counter() - started < 20:
                 try:
                     if sniff(conn, ip) == code:
@@ -124,17 +126,20 @@ def measure(binary, count, fixture):
         raise TimeoutError(f'{mode} did not reach marker at {ip}')
 
     def probe():
-        with http.client.HTTPConnection('127.0.0.1', port, timeout=5) as conn:
-            while not done.is_set():
-                current = phase
-                if current in samples:
-                    started = time.perf_counter()
-                    code = sniff(conn, STEADY_IP)
-                    samples[current].append((time.perf_counter() - started) * 1000)
-                    if code != 200:
-                        wrong_results.append((current, code))
-                memory[current].append(proc.memory_info().rss / MIB)
-                done.wait(.005)
+        try:
+            with closing(http.client.HTTPConnection('127.0.0.1', port, timeout=5)) as conn:
+                while not done.is_set():
+                    current = phase
+                    if current in samples:
+                        started = time.perf_counter()
+                        code = sniff(conn, STEADY_IP)
+                        samples[current].append((time.perf_counter() - started) * 1000)
+                        if code != 200:
+                            wrong_results.append((current, code))
+                    memory[current].append(proc.memory_info().rss / MIB)
+                    done.wait(.005)
+        except (OSError, http.client.HTTPException, psutil.Error) as error:
+            probe_errors.append(error)
 
     with tempfile.TemporaryDirectory(prefix='bouncer-load-') as folder, ThreadingHTTPServer(('127.0.0.1', 0), LAPI) as lapi:
         with socket.socket() as sock:
@@ -159,10 +164,13 @@ def measure(binary, count, fixture):
             steady_rss = memory['steady'][-1]
             pending.put('delta')
             delta_ms, delta_cpu = wait_for_sync('delta', DELTA_IP, 200)
-            with http.client.HTTPConnection('127.0.0.1', port, timeout=5) as conn:
+            with closing(http.client.HTTPConnection('127.0.0.1', port, timeout=5)) as conn:
                 assert sniff(conn, '10.0.0.0') == 501, 'delta deletion did not apply'
             pending.put('recover')
             full_ms, full_cpu = wait_for_sync('full', FULL_IP, 200)
+            done.set()
+            sampler.join(timeout=6)
+            assert not probe_errors, probe_errors
             assert not wrong_results, wrong_results[:3]
             return {'decisions': count, 'startup_ms': startup_ms, 'startup_cpu_s': startup_cpu,
                     'delta_ms': delta_ms, 'delta_cpu_s': delta_cpu, 'full_ms': full_ms, 'full_cpu_s': full_cpu,
