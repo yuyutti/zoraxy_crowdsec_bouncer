@@ -112,14 +112,18 @@ func TestHeadersRedactionAndStatus(t *testing.T) {
 	statusMu.Lock()
 	runtimeConfigStatus = ConfigStatusResponse{State: "syncing"}
 	statusMu.Unlock()
-	SetSyncResult(true, "")
-	SetSyncResult(false, "timeout")
+	SetSyncResult(SyncReport{Mode: "full", ReceivedNew: 2, AppliedNew: 1}, "")
+	SetSyncResult(SyncReport{Mode: "delta", ReceivedDeleted: 2, Removed: 1, UnknownDeletes: 1}, "")
+	SetSyncResult(SyncReport{Mode: "delta", DurationMillis: 10}, "timeout")
 	w = httptest.NewRecorder()
 	apiConfigStatusHandler(w, r)
 	var state ConfigStatusResponse
 	json.Unmarshal(w.Body.Bytes(), &state)
 	if state.State != "degraded" || !state.InitialSyncComplete || state.LastSyncSuccess.IsZero() {
 		t.Fatalf("bad state: %+v", state)
+	}
+	if state.LastFullSyncSuccess.IsZero() || state.LastDeltaSyncSuccess.IsZero() || state.SyncFailures != 1 || state.LatestSync.Mode != "delta" || state.LatestSync.DurationMillis != 10 {
+		t.Fatalf("bad sync diagnostics: %+v", state)
 	}
 	SetStopped()
 }

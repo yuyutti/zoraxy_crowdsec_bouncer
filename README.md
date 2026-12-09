@@ -1,4 +1,4 @@
-# yuyutti fork v1.2.4-2
+# yuyutti fork v1.2.4-3
 
 This is the [yuyutti fork](https://github.com/yuyutti/zoraxy_crowdsec_bouncer) of
 [Anthony Rubick's upstream project](https://github.com/AnthonyMichaelTDM/zoraxy_crowdsec_bouncer).
@@ -38,6 +38,19 @@ YAML is strict: fix unknown/duplicate fields before starting the plugin. Runtime
 onboarding/initial synchronization remains pass-through until valid bans arrive.
 The UI distinguishes onboarding, syncing, ready, degraded, error, stopped and preview.
 During LAPI outages, only cached bans that have not expired remain active.
+
+The plugin polls one stream per API key, passing `dedup=false` for both full and
+delta pulls. Use CrowdSec v1.6.1 or later for server-side support of this flag.
+Each BAN keeps its own Decision ID, including multiple BANs at the same IP.
+`full_sync_interval` defaults to `15m` and schedules a full snapshot on a regular
+poll. The new cache becomes visible after the full HTTP response has passed
+validation and the replacement index has been built. See [Decision synchronization](docs/decision-sync.md).
+
+The loopback-backed plugin management API exposes `/api/config-status` and
+`/api/decision-diagnostics`. The latter accepts `?ip=` to show the same normalized
+BAN match that the request path would use. It also shows up to 64 recent denials
+with timestamps and distinguishes BAN matches from identity errors. Keep these
+paths within Zoraxy's authenticated management access.
 
 Client identity uses Zoraxy's internal resolved `client_ip` when supplied. Configure
 Zoraxy's trusted proxies first and keep plugin RPC/UI reachable only through the
@@ -154,14 +167,14 @@ Then, copy the link to the latest binary from the [releases page](https://github
 ```bash
 cd /opt/zoraxy/plugins/zoraxycrowdsecbouncer
 # wget <LINK_TO_LATEST_BINARY>
-wget https://github.com/yuyutti/zoraxy_crowdsec_bouncer/releases/download/v1.2.4-2/zoraxycrowdsecbouncer_linux_amd64 -O zoraxycrowdsecbouncer
+wget https://github.com/yuyutti/zoraxy_crowdsec_bouncer/releases/download/v1.2.4-3/zoraxycrowdsecbouncer_linux_amd64 -O zoraxycrowdsecbouncer
 chmod +x zoraxycrowdsecbouncer
 ```
 
 Do the same for the `config.yaml` file:
 
 ```bash
-wget https://github.com/yuyutti/zoraxy_crowdsec_bouncer/releases/download/v1.2.4-2/config.yaml
+wget https://github.com/yuyutti/zoraxy_crowdsec_bouncer/releases/download/v1.2.4-3/config.yaml
 ```
 
 ### From Source
@@ -211,6 +224,7 @@ in the same directory as the plugin, there should be a `config.yaml` file with s
 api_key: YOUR_API_KEY
 agent_url: http://127.0.0.1:8080 # for example
 stream_update_frequency: 10s # How often to retrieve decision deltas from CrowdSec
+full_sync_interval: 15m     # How often to refresh the whole cache
 log_level: warning # Log level for the bouncer, options: trace, debug, info, warning, error
 is_proxied_behind_cloudflare: true # Set to true if your zoraxy instance is proxied behind Cloudflare
 ```

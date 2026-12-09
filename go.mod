@@ -1,6 +1,6 @@
 module github.com/AnthonyMichaelTDM/zoraxycrowdsecbouncer
 
-go 1.26.10
+go 1.26.11
 
 require (
 	github.com/crowdsecurity/crowdsec v1.7.8

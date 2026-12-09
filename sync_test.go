@@ -16,7 +16,7 @@ func TestSyncOutageRequestsFullSnapshot(t *testing.T) {
 	defer cancel()
 	cache := decisions.NewCache()
 	calls := 0
-	err := syncLoop(ctx, cache, time.Nanosecond, func(_ context.Context, full bool) (*models.DecisionsStreamResponse, error) {
+	err := syncLoop(ctx, cache, time.Nanosecond, time.Hour, func(_ context.Context, full bool) (*models.DecisionsStreamResponse, error) {
 		calls++
 		if full != (calls == 1 || calls == 3) {
 			t.Errorf("call %d full=%v", calls, full)
@@ -44,10 +44,43 @@ func TestSyncOutageRequestsFullSnapshot(t *testing.T) {
 		t.Fatalf("%d %v", calls, err)
 	}
 }
+
+func TestPeriodicFullRepairsMissedDeletion(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	cache := decisions.NewCache()
+	scope, value, kind, duration := "ip", "192.0.2.1", "ban", "1h"
+	calls := 0
+	err := syncLoop(ctx, cache, time.Nanosecond, time.Nanosecond, func(_ context.Context, full bool) (*models.DecisionsStreamResponse, error) {
+		calls++
+		if full != (calls == 1 || calls == 3) {
+			t.Fatalf("call %d full=%v", calls, full)
+		}
+		switch calls {
+		case 1:
+			return &models.DecisionsStreamResponse{New: []*models.Decision{{ID: 1, Scope: &scope, Value: &value, Type: &kind, Duration: &duration}}}, nil
+		case 2, 3:
+			if _, found := cache.LookupBan(value); !found {
+				t.Fatalf("call %d lost BAN before snapshot committed", calls)
+			}
+			return &models.DecisionsStreamResponse{}, nil
+		default:
+			if _, found := cache.LookupBan(value); found {
+				t.Fatal("scheduled full left BAN after its deletion event was lost")
+			}
+			cancel()
+			return nil, context.Canceled
+		}
+	})
+	if err != nil || calls != 4 {
+		t.Fatalf("calls=%d err=%v", calls, err)
+	}
+}
+
 func TestSyncCancellationAndMetricsRetry(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	if err := syncLoop(ctx, decisions.NewCache(), time.Second, func(ctx context.Context, _ bool) (*models.DecisionsStreamResponse, error) { return nil, ctx.Err() }); err != nil {
+	if err := syncLoop(ctx, decisions.NewCache(), time.Second, time.Hour, func(ctx context.Context, _ bool) (*models.DecisionsStreamResponse, error) { return nil, ctx.Err() }); err != nil {
 		t.Fatal(err)
 	}
 	ctx, cancel = context.WithCancel(context.Background())

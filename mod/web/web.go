@@ -42,18 +42,32 @@ type HeadersResponse struct {
 }
 
 type ConfigStatusResponse struct {
-	InvalidDecisions    uint64    `json:"invalidDecisions"`
-	State               string    `json:"state"`
-	InitialSyncComplete bool      `json:"initialSyncComplete"`
-	LastSyncSuccess     time.Time `json:"lastSyncSuccess"`
-	LastFailure         string    `json:"lastFailure,omitempty"`
-	ActiveDecisions     int       `json:"activeDecisions"`
-	FailurePolicy       string    `json:"failurePolicy"`
-	IPResolutionErrors  uint64    `json:"ipResolutionErrors"`
-	Onboarding          bool      `json:"onboarding"`
-	BlockingEnabled     bool      `json:"blockingEnabled"`
-	Message             string    `json:"message,omitempty"`
-	MissingFields       []string  `json:"missingFields,omitempty"`
+	InvalidDecisions     uint64     `json:"invalidDecisions"`
+	State                string     `json:"state"`
+	InitialSyncComplete  bool       `json:"initialSyncComplete"`
+	LastSyncSuccess      time.Time  `json:"lastSyncSuccess"`
+	LastDeltaSyncSuccess time.Time  `json:"lastDeltaSyncSuccess"`
+	LastFullSyncSuccess  time.Time  `json:"lastFullSyncSuccess"`
+	LatestSync           SyncReport `json:"latestSync"`
+	SyncFailures         uint64     `json:"syncFailures"`
+	LastFailure          string     `json:"lastFailure,omitempty"`
+	ActiveDecisions      int        `json:"activeDecisions"`
+	FailurePolicy        string     `json:"failurePolicy"`
+	IPResolutionErrors   uint64     `json:"ipResolutionErrors"`
+	Onboarding           bool       `json:"onboarding"`
+	BlockingEnabled      bool       `json:"blockingEnabled"`
+	Message              string     `json:"message,omitempty"`
+	MissingFields        []string   `json:"missingFields,omitempty"`
+}
+
+type SyncReport struct {
+	Mode            string `json:"mode"`
+	ReceivedNew     int    `json:"receivedNew"`
+	ReceivedDeleted int    `json:"receivedDeleted"`
+	AppliedNew      int    `json:"appliedNew"`
+	Removed         int    `json:"removed"`
+	UnknownDeletes  int    `json:"unknownDeletes"`
+	DurationMillis  int64  `json:"durationMillis"`
 }
 
 var statusMu sync.RWMutex
@@ -65,16 +79,23 @@ func SetStatusCounts(counts func() (int, uint64, uint64)) {
 	defer statusMu.Unlock()
 	statusCounts = counts
 }
-func SetSyncResult(success bool, failure string) {
+func SetSyncResult(report SyncReport, failure string) {
 	statusMu.Lock()
 	defer statusMu.Unlock()
-	if success {
+	runtimeConfigStatus.LatestSync = report
+	if failure == "" {
 		runtimeConfigStatus.InitialSyncComplete = true
 		runtimeConfigStatus.LastSyncSuccess = time.Now().UTC()
+		if report.Mode == "full" {
+			runtimeConfigStatus.LastFullSyncSuccess = runtimeConfigStatus.LastSyncSuccess
+		} else {
+			runtimeConfigStatus.LastDeltaSyncSuccess = runtimeConfigStatus.LastSyncSuccess
+		}
 		runtimeConfigStatus.LastFailure = ""
 		runtimeConfigStatus.State = "ready"
 		runtimeConfigStatus.BlockingEnabled = true
 	} else {
+		runtimeConfigStatus.SyncFailures++
 		runtimeConfigStatus.LastFailure = failure
 		if runtimeConfigStatus.InitialSyncComplete {
 			runtimeConfigStatus.State = "degraded"

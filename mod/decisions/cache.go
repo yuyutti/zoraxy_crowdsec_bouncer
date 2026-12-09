@@ -13,13 +13,20 @@ import (
 	"github.com/gaissmai/bart"
 )
 
+type cachedDecision struct {
+	models.Decision
+	prefix    netip.Prefix
+	expiresAt time.Time
+	exactIP   bool
+}
+
 // entry is the trie value for one prefix.
 type entry struct {
-	best *models.Decision
+	best *cachedDecision
 	// others holds the remaining decisions at the prefix, so the next-best one
 	// can be promoted when the winner is removed. It is nil in the common case
 	// of a single decision.
-	others []*models.Decision
+	others []*cachedDecision
 }
 
 // Cache applies decision stream updates and offers concurrent-safe IP lookups.
@@ -27,14 +34,16 @@ type entry struct {
 // retain its last known-good state while a later stream update temporarily
 // fails.
 type Cache struct {
+	// Serialize writers so a replacement can read the previous deadlines and
+	// build its index while request readers continue using the current index.
+	updates sync.Mutex
 	// mu guards decisions and trie. Updates edit the trie in place under the
 	// write lock, so lookups block while an update is being applied.
 	mu sync.RWMutex
 	// decisions maps decision IDs to decisions, so a deleted or replaced ID
 	// can be removed from the prefix it was originally indexed under.
-	decisions      map[int64]*models.Decision
+	decisions      map[int64]*cachedDecision
 	trie           *bart.Table[entry]
-	expires        map[int64]time.Time
 	expiry         expiryQueue
 	now            func() time.Time
 	invalidEntries uint64
@@ -77,17 +86,18 @@ func prefixFromDecision(decision *models.Decision) (netip.Prefix, bool) {
 
 // better reports whether a should win over b at the same prefix: higher
 // specificity first, then higher ID.
-func better(a, b *models.Decision, addr netip.Addr) bool {
-	aSpec, _ := decisionMatchSpecificity(a, addr)
-	bSpec, _ := decisionMatchSpecificity(b, addr)
-	return aSpec > bSpec || (aSpec == bSpec && a.ID > b.ID)
+func better(a, b *cachedDecision) bool {
+	if a.exactIP != b.exactIP {
+		return a.exactIP
+	}
+	return a.ID > b.ID
 }
 
 // removeAt removes list[i] in place by swapping in the last element. Order is
 // not preserved, which is fine because the winner is chosen by scanning. It is
 // safe because the trie is only touched under c.mu, so no reader or older
 // snapshot shares the slice.
-func removeAt(list []*models.Decision, i int) []*models.Decision {
+func removeAt(list []*cachedDecision, i int) []*cachedDecision {
 	last := len(list) - 1
 	list[i] = list[last]
 	list[last] = nil // don't retain the decision through the backing array
@@ -98,7 +108,7 @@ func removeAt(list []*models.Decision, i int) []*models.Decision {
 }
 
 // removeID removes the decision with the given ID from list, if present.
-func removeID(list []*models.Decision, id int64) []*models.Decision {
+func removeID(list []*cachedDecision, id int64) []*cachedDecision {
 	for i, d := range list {
 		if d.ID == id {
 			return removeAt(list, i)
@@ -108,12 +118,8 @@ func removeID(list []*models.Decision, id int64) []*models.Decision {
 }
 
 // unindex removes the decision from its prefix in the trie.
-func (c *Cache) unindex(decision *models.Decision) {
-	prefix, ok := prefixFromDecision(decision)
-	if !ok {
-		return
-	}
-	c.trie.Modify(prefix, func(old entry, found bool) (entry, bool) {
+func (c *Cache) unindex(decision *cachedDecision) {
+	c.trie.Modify(decision.prefix, func(old entry, found bool) (entry, bool) {
 		if !found {
 			return entry{}, true
 		}
@@ -125,7 +131,7 @@ func (c *Cache) unindex(decision *models.Decision) {
 		}
 		bestIdx := 0
 		for i, d := range old.others[1:] {
-			if better(d, old.others[bestIdx], prefix.Addr()) {
+			if better(d, old.others[bestIdx]) {
 				bestIdx = i + 1
 			}
 		}
@@ -135,93 +141,119 @@ func (c *Cache) unindex(decision *models.Decision) {
 }
 
 // index adds the decision to its prefix in the trie.
-func (c *Cache) index(decision *models.Decision) {
-	prefix, ok := prefixFromDecision(decision)
-	if !ok {
-		return
-	}
-	c.trie.Modify(prefix, func(old entry, found bool) (entry, bool) {
+func (c *Cache) index(decision *cachedDecision) {
+	c.trie.Modify(decision.prefix, func(old entry, found bool) (entry, bool) {
 		if !found {
 			return entry{best: decision}, false
 		}
 		winner, loser := old.best, decision
-		if better(decision, old.best, prefix.Addr()) {
+		if better(decision, old.best) {
 			winner, loser = decision, old.best
 		}
 		return entry{best: winner, others: append(old.others, loser)}, false
 	})
 }
 
+type UpdateCounts struct {
+	AppliedNew     int
+	Removed        int
+	UnknownDeletes int
+}
+
 // Apply updates the cache with one response from /v1/decisions/stream.
-func (c *Cache) Apply(update *models.DecisionsStreamResponse) {
+func (c *Cache) Apply(update *models.DecisionsStreamResponse) UpdateCounts {
+	var counts UpdateCounts
 	if update == nil || (len(update.New) == 0 && len(update.Deleted) == 0) {
-		return
+		return counts
 	}
 
+	c.updates.Lock()
+	defer c.updates.Unlock()
 	c.mu.Lock()
 	defer c.mu.Unlock()
 
+	var removedDeadlines map[int64]time.Time
 	for _, decision := range update.Deleted {
 		if decision == nil {
 			continue
 		}
 		if existing, ok := c.decisions[decision.ID]; ok {
-			c.unindex(existing)
-			delete(c.decisions, decision.ID)
-			delete(c.expires, decision.ID)
+			if len(update.New) > 0 {
+				if removedDeadlines == nil {
+					removedDeadlines = make(map[int64]time.Time)
+				}
+				removedDeadlines[decision.ID] = existing.expiresAt
+			}
+			c.remove(existing)
+			counts.Removed++
+		} else {
+			counts.UnknownDeletes++
 		}
 	}
 
 	now := c.now()
-	c.expireLocked(now)
 	for _, input := range update.New {
 		if input == nil {
 			continue
 		}
-		oldExpiry := c.expires[input.ID]
+		oldExpiry := removedDeadlines[input.ID]
 		if existing, ok := c.decisions[input.ID]; ok {
-			c.unindex(existing)
-			delete(c.decisions, input.ID)
-			delete(c.expires, input.ID)
+			oldExpiry = existing.expiresAt
+			c.remove(existing)
 		}
-		prefix, valid := prefixFromDecision(input)
-		if input.Type == nil || !strings.EqualFold(*input.Type, "ban") {
-			continue
+		if c.add(input, now, oldExpiry) {
+			counts.AppliedNew++
 		}
-		if !valid || input.Duration == nil {
-			c.invalidEntries++
-			continue
-		}
-		duration, err := time.ParseDuration(*input.Duration)
-		if err != nil || duration <= 0 || duration > 10*365*24*time.Hour {
-			c.invalidEntries++
-			continue
-		}
-		until := now.Add(duration)
-		// The same ID denotes the same decision, not a renewed ban. Full resync
-		// also preserves earlier deadlines. A genuinely renewed decision needs a new ID.
-		if !oldExpiry.IsZero() && oldExpiry.Before(until) {
-			until = oldExpiry
-		}
-		if !until.After(now) {
-			continue
-		}
-		d := cloneDecision(input)
-		// Normalize the indexed value without modifying the caller's model.
-		if prefix.Addr().Is4() {
-			value := prefix.String()
-			d.Value = &value
-		}
-		c.decisions[d.ID] = d
-		c.expires[d.ID] = until
-		heap.Push(&c.expiry, expiryEvent{d.ID, until})
-		c.index(d)
 	}
+	c.expireLocked(now)
 	// Repeated stream entries must not accumulate stale expiry events forever.
 	if len(c.expiry) > 2*len(c.decisions)+1024 {
 		c.rebuildExpiry()
 	}
+	return counts
+}
 
+func (c *Cache) remove(d *cachedDecision) {
+	c.unindex(d)
+	delete(c.decisions, d.ID)
+}
+
+func (c *Cache) add(input *models.Decision, now, oldExpiry time.Time) bool {
+	if input.Type == nil || !strings.EqualFold(*input.Type, "ban") {
+		return false
+	}
+	prefix, valid := prefixFromDecision(input)
+	if !valid || input.Duration == nil {
+		c.invalidEntries++
+		return false
+	}
+	duration, err := time.ParseDuration(*input.Duration)
+	if err != nil || duration <= 0 || duration > 10*365*24*time.Hour {
+		c.invalidEntries++
+		return false
+	}
+	until := now.Add(duration)
+	// CrowdSec reports residual duration. Replays must preserve the earliest
+	// local deadline for an ID still held by the cache.
+	if !oldExpiry.IsZero() && oldExpiry.Before(until) {
+		until = oldExpiry
+	}
+	if !until.After(now) {
+		return false
+	}
+	d := &cachedDecision{
+		Decision: copyDecision(input), prefix: prefix, expiresAt: until,
+		exactIP: prefix.IsSingleIP() && strings.EqualFold(*input.Scope, "ip"),
+	}
+	// Normalize the indexed value without modifying the caller's model.
+	if prefix.Addr().Is4() {
+		value := prefix.String()
+		d.Value = &value
+	}
+	c.decisions[d.ID] = d
+	heap.Push(&c.expiry, expiryEvent{d.ID, until})
+	c.index(d)
+	return true
 }
 
 // GetBan returns the most specific matching IP or CIDR ban decision, if any.
@@ -233,16 +265,21 @@ func (c *Cache) GetBan(rawIP string) *models.Decision {
 	ip = ip.Unmap()
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	return cloneDecision(c.findBan(ip))
+	d := c.findBan(ip)
+	if d == nil {
+		return nil
+	}
+	result := copyDecision(&d.Decision)
+	return &result
 }
 
-func (c *Cache) findBan(ip netip.Addr) *models.Decision {
+func (c *Cache) findBan(ip netip.Addr) *cachedDecision {
 	e, ok := c.trie.Lookup(ip)
 	if !ok {
 		return nil
 	}
 	now := c.now()
-	if c.expires[e.best.ID].After(now) {
+	if e.best.expiresAt.After(now) {
 		return e.best
 	}
 	// Longest prefix lookup stays indexed. Expired winners fall back to other
@@ -253,18 +290,14 @@ func (c *Cache) findBan(ip netip.Addr) *models.Decision {
 		if !ok {
 			return nil
 		}
-		if c.expires[e.best.ID].After(now) {
+		if e.best.expiresAt.After(now) {
 			return e.best
 		}
-		var best *models.Decision
-		consider := func(d *models.Decision) {
-			if c.expires[d.ID].After(now) && (best == nil || better(d, best, ip)) {
+		var best *cachedDecision
+		for _, d := range e.others {
+			if d.expiresAt.After(now) && (best == nil || better(d, best)) {
 				best = d
 			}
-		}
-		consider(e.best)
-		for _, d := range e.others {
-			consider(d)
 		}
 		if best != nil {
 			return best
@@ -277,25 +310,8 @@ func (c *Cache) findBan(ip netip.Addr) *models.Decision {
 	return nil
 }
 
-func decisionMatchSpecificity(decision *models.Decision, ip netip.Addr) (int, bool) {
-	if decision == nil || decision.Scope == nil || decision.Value == nil {
-		return 0, false
-	}
-
-	prefix, ok := prefixFromDecision(decision)
-	ip = ip.Unmap()
-	if !ok || !prefix.Contains(ip) {
-		return 0, false
-	}
-	specificity := prefix.Bits()
-	if strings.EqualFold(*decision.Scope, "ip") && prefix.Bits() == ip.BitLen() {
-		specificity++
-	}
-	return specificity, true
-}
-
 func NewCacheWithClock(now func() time.Time) *Cache {
-	return &Cache{decisions: make(map[int64]*models.Decision), trie: new(bart.Table[entry]), expires: make(map[int64]time.Time), now: now}
+	return &Cache{decisions: make(map[int64]*cachedDecision), trie: new(bart.Table[entry]), now: now}
 }
 
 type expiryEvent struct {
@@ -315,33 +331,34 @@ func (q *expiryQueue) Pop() any {
 	return last
 }
 func (c *Cache) rebuildExpiry() {
-	c.expiry = make(expiryQueue, 0, len(c.expires))
-	for id, until := range c.expires {
-		c.expiry = append(c.expiry, expiryEvent{id, until})
+	c.expiry = make(expiryQueue, 0, len(c.decisions))
+	for id, d := range c.decisions {
+		c.expiry = append(c.expiry, expiryEvent{id, d.expiresAt})
 	}
 	heap.Init(&c.expiry)
 }
 func (c *Cache) expireLocked(now time.Time) {
 	for len(c.expiry) > 0 && !c.expiry[0].until.After(now) {
 		e := heap.Pop(&c.expiry).(expiryEvent)
-		if c.expires[e.id] != e.until {
-			continue
+		if d := c.decisions[e.id]; d != nil && d.expiresAt == e.until {
+			c.remove(d)
 		}
-		if d := c.decisions[e.id]; d != nil {
-			c.unindex(d)
-		}
-		delete(c.decisions, e.id)
-		delete(c.expires, e.id)
 	}
 }
-func (c *Cache) Expire() { c.mu.Lock(); defer c.mu.Unlock(); c.expireLocked(c.now()) }
+func (c *Cache) Expire() {
+	c.updates.Lock()
+	defer c.updates.Unlock()
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.expireLocked(c.now())
+}
 func (c *Cache) ActiveCount() int {
 	c.mu.RLock()
 	defer c.mu.RUnlock()
 	count := 0
 	now := c.now()
-	for _, until := range c.expires {
-		if until.After(now) {
+	for _, d := range c.decisions {
+		if d.expiresAt.After(now) {
 			count++
 		}
 	}
@@ -349,28 +366,55 @@ func (c *Cache) ActiveCount() int {
 }
 
 // Replace is invoked only after a complete snapshot was fetched successfully.
-func (c *Cache) Replace(snapshot *models.DecisionsStreamResponse) {
+func (c *Cache) Replace(snapshot *models.DecisionsStreamResponse) UpdateCounts {
+	var counts UpdateCounts
 	if snapshot == nil {
-		return
+		return counts
 	}
+	c.updates.Lock()
+	defer c.updates.Unlock()
+
 	next := NewCacheWithClock(c.now)
-	next.Apply(snapshot)
-	c.mu.Lock()
-	defer c.mu.Unlock()
-	for id, until := range next.expires {
-		if old := c.expires[id]; !old.IsZero() && old.Before(until) {
-			next.expires[id] = old
+	next.decisions = make(map[int64]*cachedDecision, len(snapshot.New))
+	next.expiry = make(expiryQueue, 0, len(snapshot.New))
+	now := c.now()
+	for _, input := range snapshot.New {
+		if input == nil {
+			continue
+		}
+		var oldExpiry time.Time
+		if previous := c.decisions[input.ID]; previous != nil {
+			oldExpiry = previous.expiresAt
+		}
+		if existing := next.decisions[input.ID]; existing != nil {
+			if until := existing.expiresAt; oldExpiry.IsZero() || until.Before(oldExpiry) {
+				oldExpiry = until
+			}
+			next.remove(existing)
+		}
+		if next.add(input, now, oldExpiry) {
+			counts.AppliedNew++
 		}
 	}
-	next.rebuildExpiry()
-	c.decisions, c.trie, c.expires, c.expiry = next.decisions, next.trie, next.expires, next.expiry
+	for _, deleted := range snapshot.Deleted {
+		if deleted != nil && c.decisions[deleted.ID] == nil {
+			counts.UnknownDeletes++
+		}
+	}
+	for id := range c.decisions {
+		if next.decisions[id] == nil {
+			counts.Removed++
+		}
+	}
+
+	c.mu.Lock()
+	c.decisions, c.trie, c.expiry = next.decisions, next.trie, next.expiry
 	c.invalidEntries += next.invalidEntries
+	c.mu.Unlock()
+	return counts
 }
 
-func cloneDecision(d *models.Decision) *models.Decision {
-	if d == nil {
-		return nil
-	}
+func copyDecision(d *models.Decision) models.Decision {
 	out := *d
 	if d.Simulated != nil {
 		v := *d.Simulated
@@ -385,14 +429,19 @@ func cloneDecision(d *models.Decision) *models.Decision {
 	}
 	out.Scope, out.Value, out.Type = clone(d.Scope), clone(d.Value), clone(d.Type)
 	out.Duration, out.Origin, out.Scenario = clone(d.Duration), clone(d.Origin), clone(d.Scenario)
-	return &out
+	return out
 }
 
 // Ban is an immutable, allocation-free request result; full models are copied
 // only by GetBan for callers that need all diagnostic fields.
 type Ban struct {
-	ID     int64
-	Origin string
+	IP        netip.Addr   `json:"ip"`
+	Prefix    netip.Prefix `json:"prefix"`
+	ID        int64        `json:"id"`
+	Scope     string       `json:"scope"`
+	Origin    string       `json:"origin"`
+	Scenario  string       `json:"scenario"`
+	ExpiresAt time.Time    `json:"expiresAt"`
 }
 
 func (c *Cache) LookupBan(raw string) (Ban, bool) {
@@ -400,17 +449,21 @@ func (c *Cache) LookupBan(raw string) (Ban, bool) {
 	if err != nil || ip.Zone() != "" {
 		return Ban{}, false
 	}
+	ip = ip.Unmap()
 	c.mu.RLock()
 	defer c.mu.RUnlock()
-	d := c.findBan(ip.Unmap())
+	d := c.findBan(ip)
 	if d == nil {
-		return Ban{}, false
+		return Ban{IP: ip}, false
 	}
-	origin := "unknown"
+	match := Ban{IP: ip, Prefix: d.prefix, ID: d.ID, Origin: "unknown", Scope: *d.Scope, ExpiresAt: d.expiresAt.UTC()}
 	if d.Origin != nil {
-		origin = *d.Origin
+		match.Origin = *d.Origin
 	}
-	return Ban{d.ID, origin}, true
+	if d.Scenario != nil {
+		match.Scenario = *d.Scenario
+	}
+	return match, true
 }
 
 func (c *Cache) InvalidCount() uint64 {

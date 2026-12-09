@@ -24,6 +24,10 @@ import (
 )
 
 func startBouncer(g *errgroup.Group, ctx context.Context, cfg *config.PluginConfig, logger *logrus.Logger, cache *decisions.Cache, mh *metrics.MetricsHandler) error {
+	fullInterval, err := time.ParseDuration(cfg.FullSyncInterval)
+	if err != nil {
+		return errors.New("invalid full_sync_interval")
+	}
 	bouncer := &csbouncer.StreamBouncer{
 		APIKey: cfg.APIKey, APIUrl: cfg.AgentUrl, UserAgent: info.BOUNCER_USER_AGENT,
 		TickerInterval: cfg.StreamUpdateFrequency, Scopes: []string{"ip", "range"},
@@ -34,7 +38,7 @@ func startBouncer(g *errgroup.Group, ctx context.Context, cfg *config.PluginConf
 	// Keep one stream consumer/key. The dependency's Run does not reset Startup
 	// after an outage; our polling loop explicitly requests a replacement then.
 	g.Go(func() error {
-		return runDecisionSync(ctx, bouncer, cache, bouncer.TickerIntervalDuration)
+		return runDecisionSync(ctx, bouncer, cache, fullInterval)
 	})
 	g.Go(func() error {
 		ticker := time.NewTicker(time.Second)
@@ -93,8 +97,10 @@ func main() {
 	}
 
 	// initialize the logger
-	logger := logrus.StandardLogger()
-	logger.Level = pluginConfig.LogLevel
+	// The CrowdSec API-key transport uses the global logger and can dump
+	// credentials and response bodies at trace level.
+	logger := logrus.New()
+	logger.SetLevel(pluginConfig.LogLevel)
 
 	missingFields := pluginConfig.MissingRequiredFields()
 	onboardingMode := len(missingFields) > 0
@@ -119,6 +125,7 @@ func main() {
 	// errGroup and context for plugin goroutines
 	g, ctx := errgroup.WithContext(context.Background())
 	decisionCache := decisions.NewCache()
+	denials := &dynamiccapture.Denials{}
 
 	// initialize metrics and register custom and CrowdSec metrics
 	metricsHandler := metrics.NewMetricsHandler(logger)
@@ -139,15 +146,15 @@ func main() {
 		If there is not a decision matching the requests IP, we will skip the request so
 		that it can be handled by the next plugin or Zoraxy itself.
 		If there is a decision for the request IP, we will accept the request and handle it in the dynamic capture handler.
-		We will also print the request information to the console for debugging purposes.
 	*/
 	pathRouter.RegisterDynamicSniffHandler("/d_sniff", http.DefaultServeMux, func(dsfr *plugin.DynamicSniffForwardRequest) plugin.SniffResult {
-		return dynamiccapture.SniffHandler(logger, metricsHandler, pluginConfig, dsfr, decisionCache)
+		return dynamiccapture.SniffHandler(metricsHandler, pluginConfig, dsfr, decisionCache, denials)
 	})
 	pathRouter.RegisterDynamicCaptureHandle(info.DYNAMIC_CAPTURE_INGRESS, http.DefaultServeMux, func(w http.ResponseWriter, r *http.Request) {
 		blockHandler.ServeHTTP(w, r)
 	})
 
+	web.RegisterDecisionDiagnostics(http.DefaultServeMux, decisionCache, denials)
 	web.InitWebServer(logger, g, ctx, runtimeCfg.Port, configStatus)
 	if !onboardingMode {
 		if err := startBouncer(g, ctx, pluginConfig, logger, decisionCache, metricsHandler); err != nil {

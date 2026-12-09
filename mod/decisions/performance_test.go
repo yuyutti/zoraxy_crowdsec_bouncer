@@ -3,6 +3,7 @@ package decisions
 import (
 	"fmt"
 	"net/netip"
+	"strings"
 	"testing"
 
 	"github.com/crowdsecurity/crowdsec/pkg/models"
@@ -153,9 +154,14 @@ func TestIndexPreservesDecisionMatching(t *testing.T) {
 			var want *models.Decision
 			best := -1
 			for _, d := range c.decisions {
-				specificity, match := decisionMatchSpecificity(d, ip)
+				prefix, ok := prefixFromDecision(&d.Decision)
+				match := ok && prefix.Contains(ip)
+				specificity := prefix.Bits()
+				if strings.EqualFold(*d.Scope, "ip") && specificity == ip.BitLen() {
+					specificity++
+				}
 				if match && (want == nil || specificity > best || (specificity == best && d.ID > want.ID)) {
-					want = d
+					want = &d.Decision
 					best = specificity
 				}
 			}

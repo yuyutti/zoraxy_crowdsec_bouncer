@@ -85,20 +85,31 @@ func TestSniffSpoofAndErrorPolicies(t *testing.T) {
 		t.Fatal(err)
 	}
 	cache := decisions.NewCache()
+	denials := &Denials{}
 	scope, value, kind, duration := "ip", "192.0.2.1", "ban", "1h"
 	cache.Apply(&models.DecisionsStreamResponse{New: []*models.Decision{{ID: 1, Scope: &scope, Value: &value, Type: &kind, Duration: &duration}}})
 	for _, req := range []*plugin.DynamicSniffForwardRequest{
 		nil, {RemoteAddr: "192.0.2.1:80", Header: map[string][]string{"X-Real-IP": {"invalid"}}}, {ClientIP: "invalid", RemoteAddr: "198.51.100.1"},
 	} {
-		if SniffHandler(logger, mh, cfg, req, cache) != plugin.SniffResultAccept {
+		if SniffHandler(mh, cfg, req, cache, denials) != plugin.SniffResultAccept {
 			t.Fatal("failed open")
 		}
 	}
 	if mh.IPResolutionErrors.Load() != 2 {
 		t.Fatal("resolution errors not separate")
 	}
-	if SniffHandler(logger, mh, cfg, &plugin.DynamicSniffForwardRequest{RemoteAddr: "198.51.100.1"}, cache) != plugin.SniffResultSkip {
+	if SniffHandler(mh, cfg, &plugin.DynamicSniffForwardRequest{RemoteAddr: "198.51.100.1"}, cache, denials) != plugin.SniffResultSkip {
 		t.Fatal("unbanned client rejected")
+	}
+	recent := denials.Recent()
+	if len(recent) != 3 || recent[0].Ban.IP.IsValid() || recent[1].Ban.ID != 1 || recent[2].Ban.IP.IsValid() {
+		t.Fatalf("wrong denial diagnostics: %+v", recent)
+	}
+	for range recentDenialLimit {
+		SniffHandler(mh, cfg, nil, cache, denials)
+	}
+	if recent := denials.Recent(); len(recent) != recentDenialLimit || recent[len(recent)-1].Ban.IP.IsValid() {
+		t.Fatal("new denials did not replace oldest entries")
 	}
 }
 func FuzzBlockRequest(f *testing.F) {
