@@ -18,6 +18,7 @@ import (
 )
 
 const DefaultStreamUpdateFrequency = "10s"
+const DefaultFullSyncInterval = "15m"
 const PlaceholderAPIKey = "<CROWDSEC_BOUNCER_API_KEY>"
 
 var ErrConfigCreated = errors.New("config file created")
@@ -27,6 +28,8 @@ const defaultConfigTemplate = `# Crowdsec Bouncer Configuration
 agent_url: http://127.0.0.1:8080
 # How frequently to request decision deltas from CrowdSec's stream endpoint.
 stream_update_frequency: 10s
+# How frequently to replace the decision cache with an LAPI snapshot.
+full_sync_interval: 15m
 # Log level for the bouncer, options: trace, debug, info, warning, error
 log_level: warning
 # Set to true if zoraxy is proxied behind Cloudflare
@@ -37,6 +40,7 @@ type PluginConfig struct {
 	APIKey                    string `yaml:"api_key"`
 	AgentUrl                  string `yaml:"agent_url"`
 	StreamUpdateFrequency     string `yaml:"stream_update_frequency"`
+	FullSyncInterval          string `yaml:"full_sync_interval"`
 	LogLevelString            string `yaml:"log_level"`
 	IsProxiedBehindCloudflare bool   `yaml:"is_proxied_behind_cloudflare"`
 
@@ -83,6 +87,13 @@ func (p *PluginConfig) PostProcess() error {
 	interval, err := time.ParseDuration(p.StreamUpdateFrequency)
 	if err != nil || interval <= 0 || interval > 24*time.Hour {
 		return errors.New("stream_update_frequency must be positive and at most 24h")
+	}
+	if p.FullSyncInterval == "" {
+		p.FullSyncInterval = DefaultFullSyncInterval
+	}
+	fullInterval, err := time.ParseDuration(p.FullSyncInterval)
+	if err != nil || fullInterval < time.Second || fullInterval > 7*24*time.Hour {
+		return errors.New("full_sync_interval must be between 1s and 168h")
 	}
 	if p.AgentUrl != "" {
 		u, err := url.Parse(p.AgentUrl)

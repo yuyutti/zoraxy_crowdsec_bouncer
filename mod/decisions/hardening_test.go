@@ -3,6 +3,7 @@ package decisions
 import (
 	"github.com/crowdsecurity/crowdsec/pkg/models"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 )
@@ -96,6 +97,81 @@ func TestMappedCIDRAndNativeFamilies(t *testing.T) {
 		if c.GetBan(raw) != nil {
 			t.Fatalf("cross-family inference %s", raw)
 		}
+	}
+}
+
+func TestDecisionIDsKeepOtherOriginsAndRanges(t *testing.T) {
+	cache := NewCache()
+	a := decision(1, "ip", "192.0.2.1", "ban")
+	a.Origin, a.Scenario = str("cscli"), str("manual")
+	b := decision(2, "ip", "::ffff:192.0.2.1", "ban")
+	b.Origin, b.Scenario = str("CAPI"), str("community")
+	wide := decision(3, "range", "192.0.2.0/24", "ban")
+	cache.Replace(&models.DecisionsStreamResponse{New: []*models.Decision{wide, a, b}})
+	if ban, found := cache.LookupBan("::ffff:192.0.2.1"); !found || ban.ID != b.ID || ban.Origin != "CAPI" || ban.Scenario != "community" || ban.Prefix.String() != "192.0.2.1/32" || !ban.ExpiresAt.After(time.Now()) {
+		t.Fatalf("wrong initial match: %+v", ban)
+	}
+	counts := cache.Apply(&models.DecisionsStreamResponse{Deleted: []*models.Decision{{ID: b.ID}, {ID: 99}}})
+	if got := cache.GetBan("192.0.2.1"); counts.Removed != 1 || counts.UnknownDeletes != 1 || !sameID(got, a) {
+		t.Fatalf("wrong deletion counts or decision: %+v", counts)
+	}
+	cache.Apply(&models.DecisionsStreamResponse{Deleted: []*models.Decision{{ID: a.ID}}})
+	if !sameID(cache.GetBan("192.0.2.1"), wide) || !sameID(cache.GetBan("192.0.2.2"), wide) {
+		t.Fatal("exact IP deletion removed a wider BAN")
+	}
+}
+
+func TestReplayedDeadlineAcrossFullAndDelta(t *testing.T) {
+	now := time.Now()
+	cache := NewCacheWithClock(func() time.Time { return now })
+	d := decision(1, "ip", "192.0.2.1", "ban")
+	d.Duration = str("3s")
+	cache.Apply(&models.DecisionsStreamResponse{New: []*models.Decision{d}})
+	now = now.Add(time.Second)
+	cache.Replace(&models.DecisionsStreamResponse{New: []*models.Decision{d}})
+	now = now.Add(time.Second)
+	cache.Apply(&models.DecisionsStreamResponse{New: []*models.Decision{d}, Deleted: []*models.Decision{{ID: d.ID}}})
+	now = now.Add(time.Second)
+	if _, found := cache.LookupBan("192.0.2.1"); found {
+		t.Fatal("replayed decision extended its deadline")
+	}
+}
+
+func TestReplacementKeepsOldIndexReadableDuringBuild(t *testing.T) {
+	var blockClock atomic.Bool
+	building, resume := make(chan struct{}), make(chan struct{})
+	now := time.Now()
+	cache := NewCacheWithClock(func() time.Time {
+		if blockClock.Swap(false) {
+			close(building)
+			<-resume
+		}
+		return now
+	})
+	a := decision(1, "ip", "192.0.2.1", "ban")
+	b := decision(2, "ip", "192.0.2.2", "ban")
+	cache.Apply(&models.DecisionsStreamResponse{New: []*models.Decision{a}})
+	blockClock.Store(true)
+	replaced := make(chan struct{})
+	go func() {
+		cache.Replace(&models.DecisionsStreamResponse{New: []*models.Decision{b}})
+		close(replaced)
+	}()
+	<-building
+	lookedUp := make(chan bool, 1)
+	go func() { lookedUp <- sameID(cache.GetBan(*a.Value), a) && cache.GetBan(*b.Value) == nil }()
+	select {
+	case ok := <-lookedUp:
+		if !ok {
+			t.Error("lookup observed unfinished snapshot")
+		}
+	case <-time.After(time.Second):
+		t.Error("snapshot construction blocked current lookups")
+	}
+	close(resume)
+	<-replaced
+	if cache.GetBan(*a.Value) != nil || !sameID(cache.GetBan(*b.Value), b) {
+		t.Fatal("completed snapshot was not published")
 	}
 }
 func TestCacheConcurrentAndStaleExpiry(t *testing.T) {

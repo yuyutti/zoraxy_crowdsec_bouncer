@@ -1,3 +1,11 @@
+## v1.2.4-3 (unreleased)
+
+- Accept every BAN Decision ID in startup and delta streams with `dedup=false`.
+- Refresh the full Decision cache periodically, with an atomic swap after response validation. A failed pull keeps active bans until their deadlines.
+- Add local-only diagnostics for matched Decision IDs, source IPs, ranges, origins, scenarios, expiries and sync outcomes.
+- Merge upstream's case-only rename to `makefile` with the fork's build and test targets intact.
+- Use Go 1.26.11 for the standard-library security fix reported by `govulncheck`.
+
 ## v1.2.4-2 (2026-10-30)
 
 - Change the optional evil page text to two lines: "I'm a teapot. You are evil."

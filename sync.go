@@ -18,24 +18,13 @@ import (
 
 type streamFetch func(context.Context, bool) (*models.DecisionsStreamResponse, error)
 
-func runDecisionSync(ctx context.Context, b *csbouncer.StreamBouncer, cache *decisions.Cache, interval time.Duration) error {
-	return syncLoop(ctx, cache, interval, func(ctx context.Context, full bool) (*models.DecisionsStreamResponse, error) {
-		opts := b.Opts
-		opts.Startup = full
-		data, resp, err := b.APIClient.Decisions.GetStream(ctx, opts)
-		if resp != nil && resp.Response != nil && resp.Response.Body != nil {
-			_ = resp.Response.Body.Close()
-		}
-		csbouncer.TotalLAPICalls.Inc()
-		if err != nil {
-			csbouncer.TotalLAPIError.Inc()
-		}
-		return data, err
-	})
+func runDecisionSync(ctx context.Context, b *csbouncer.StreamBouncer, cache *decisions.Cache, fullInterval time.Duration) error {
+	return syncLoop(ctx, cache, b.TickerIntervalDuration, fullInterval, decisionStreamFetcher(b))
 }
 
-func syncLoop(ctx context.Context, cache *decisions.Cache, interval time.Duration, fetch streamFetch) error {
-	full := true
+func syncLoop(ctx context.Context, cache *decisions.Cache, interval, fullInterval time.Duration, fetch streamFetch) error {
+	var nextFull time.Time
+	lastWasFull := false
 	timer := time.NewTimer(0)
 	defer timer.Stop()
 	for {
@@ -44,32 +33,56 @@ func syncLoop(ctx context.Context, cache *decisions.Cache, interval time.Duratio
 			return nil
 		case <-timer.C:
 		}
+		if ctx.Err() != nil {
+			return nil
+		}
+		started := time.Now()
+		// A scheduled full replaces one poll. Reserve at least one normal
+		// delta between successful fulls even if the configured interval is short.
+		full := nextFull.IsZero() || (!lastWasFull && !started.Before(nextFull))
+		report := web.SyncReport{Mode: "delta"}
+		if full {
+			report.Mode = "full"
+		}
 		callCtx, cancel := context.WithTimeout(ctx, 10*time.Second)
 		update, err := fetch(callCtx, full)
+		if callCtx.Err() != nil {
+			err = callCtx.Err()
+		}
 		cancel()
 		if ctx.Err() != nil {
 			return nil
 		}
+		failure := ""
+		delay := interval
 		if err != nil || update == nil {
-			category := "lapi"
-			if errors.Is(err, context.DeadlineExceeded) {
-				category = "timeout"
+			switch {
+			case errors.Is(err, context.DeadlineExceeded):
+				failure = "timeout"
+			case err == nil || errors.Is(err, errInvalidDecisionStream):
+				failure = "invalid-response"
+			default:
+				failure = "lapi"
 			}
-			if update == nil && err == nil {
-				category = "invalid-response"
-			}
-			web.SetSyncResult(false, category)
-			full = true
-		} else {
+			nextFull = time.Time{}
 			if full {
-				cache.Replace(update)
-			} else {
-				cache.Apply(update)
+				delay = max(interval, 5*time.Second)
 			}
-			web.SetSyncResult(true, "")
-			full = false
+		} else {
+			report.ReceivedNew, report.ReceivedDeleted = len(update.New), len(update.Deleted)
+			var counts decisions.UpdateCounts
+			if full {
+				counts = cache.Replace(update)
+				nextFull = time.Now().Add(fullInterval)
+			} else {
+				counts = cache.Apply(update)
+			}
+			report.AppliedNew, report.Removed, report.UnknownDeletes = counts.AppliedNew, counts.Removed, counts.UnknownDeletes
 		}
-		timer.Reset(interval)
+		lastWasFull = full
+		report.DurationMillis = time.Since(started).Milliseconds()
+		web.SetSyncResult(report, failure)
+		timer.Reset(delay)
 	}
 }
 

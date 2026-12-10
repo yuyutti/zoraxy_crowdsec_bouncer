@@ -1,6 +1,6 @@
 # Local verification and isolated E2E
 
-Run from the repository root with Go 1.26.10+, Node.js, Python 3, GNU make,
+Run from the repository root with Go 1.26.11+, Node.js, Python 3, GNU make,
 Bash and jq. `-race` needs a supported C compiler (GCC/Clang on Linux; a MinGW
 compiler on Windows). Go source uses gofmt; sample YAML uses four spaces.
 
@@ -26,17 +26,35 @@ go test ./mod/dynamiccapture -run '^$' -fuzz FuzzBlockRequest -fuzztime 10s
 ```
 
 The package tests use injected clocks, httptest servers, a temporary plugin process
-and synthetic stream fetches. They do not contact a real CrowdSec or Cloudflare
-service. The UI tests execute the actual script with a small DOM test double;
-they do not establish full browser rendering/accessibility behavior.
+and synthetic stream fetches. The Docker tests exercise the real CrowdSec Local API.
+The UI tests execute the actual script with a small DOM test double. Browser visual
+acceptance and Cloudflare routes require separate verification.
 
-`GetBan` returns a defensive model copy. The request path uses `LookupBan`, a small
-value result with no allocations. Benchmark both APIs separately; the ownership
-boundary deliberately makes full-model hit lookups slower than upstream's shared
-mutable pointers. Missing-hit and request-value lookup keep the prefix index;
+`GetBan` returns a defensive model copy. The request path uses `LookupBan`, a value
+result with no allocations. Benchmark both APIs separately. Hit and miss lookups use the prefix index;
 expiry checking does not scan all decisions. Expiry maintenance uses a heap and
 coalesces stale events. A prefix with many expired candidates can require scanning
 that prefix's candidates until the periodic sweep removes them.
+
+## Large caches
+
+`BenchmarkDecisionScale` exercises construction, IPv4 and IPv6 hits, a CIDR
+hit, a miss, and deletion batches at 600,000 and 1,000,000 synthetic Decision
+IDs. Copy the benchmark unchanged to the v1.2.4-2 checkout and run both with
+the same Go toolchain. Keep other builds off the test machine while benchmarking.
+
+```sh
+go test ./mod/decisions -run '^$' -bench 'BenchmarkDecisionScale/.*/Build$' -benchtime=1x -benchmem
+go test ./mod/decisions -run '^$' -bench 'BenchmarkDecisionScale/.*/(IPv4|IPv6|CIDR|Miss|Delete1000)$' -benchtime=300ms -benchmem
+python tools/decision_load.py /path/to/previous-binary /path/to/candidate-binary
+```
+
+The Python runner uses `psutil` to record process CPU and sampled resident
+memory. It serves identical loopback LAPI responses to the real binaries and
+measures initial and recovery full pulls, a delta and concurrent sniff latency.
+It checks that the already cached BAN remains enforced during replacement. This
+fixture measures Bouncer cost. CrowdSec database latency and production hardware
+need their own measurements.
 
 ## Docker E2E
 
@@ -59,7 +77,10 @@ localhost SNI via curl --connect-to; it does not follow the global HTTP redirect
 and mistake it for an upstream response. It checks curl's actual local
 IPv4/IPv6 addresses separately, unbanned upstream access, 403 default, forged
 headers, 418 Evil, removal, expiry during an outage, recovery, missing custom page
-fallback and public UI/RPC isolation. It restores config and removes only decisions
+fallback and public UI/RPC isolation. The real LAPI sequence compares `new` and
+`deleted` Decision IDs with the default and `dedup=false`, and checks exact ID
+deletion followed by IP deletion while the same plugin process polls deltas.
+It restores config and removes only decisions
 with its unique run-specific reason/IDs. It never calls `decisions delete --all`.
 This is an executable runner, **not a record of an already completed Docker run**.
 
